@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="./assets/banner.svg" alt="kabak-ai" width="100%" />
+</p>
+
 # Kabak AI
 
 [![License](https://img.shields.io/github/license/beydah/Kabak-AI)](LICENSE)

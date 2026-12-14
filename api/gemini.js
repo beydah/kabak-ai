@@ -10,16 +10,98 @@ const MAX_PROMPT_CHARS = 30_000;
 const MAX_VIDEO_PROMPT_CHARS = 8_000;
 const MAX_VIDEO_BYTES = 20 * 1024 * 1024;
 const SIGNED_MEDIA_TTL_MS = 30 * 60 * 1000;
+const RATE_LIMIT_WINDOW_MS = 60_000;
+const RATE_LIMIT_MAX_REQUESTS = 20;
 const ALLOWED_MODELS = new Set([
     'gemini-2.0-flash',
     'gemini-2.5-flash',
     'gemini-3-pro-image-preview',
 ]);
 
+const SECRET_PATTERNS = [
+    [/\bAIza[0-9A-Za-z_-]{20,}\b/g, '[REDACTED]'],
+    [/([?&]key=)[^&\s'"]+/gi, '$1[REDACTED]'],
+    [/\b(x-goog-api-key\s*[:=]\s*)[^\s,'"]+/gi, '$1[REDACTED]'],
+    [/\b(Authorization\s*[:=]\s*(?:Bearer|Basic)\s+)[^\s,'"]+/gi, '$1[REDACTED]'],
+];
+
+export const F_Sanitize_For_Logs = (value) => {
+    let text = String(value ?? '');
+    for (const [pattern, replacement] of SECRET_PATTERNS) {
+        text = text.replace(pattern, replacement);
+    }
+    return text;
+};
+
+export const F_Resolve_Cors_Origin = (origin, host, allowed_origins_env = '') => {
+    if (!origin) return { allowed: true, allow_origin: '' };
+    const allowlist = allowed_origins_env
+        .split(',')
+        .map((item) => item.trim())
+        .filter(Boolean);
+    if (allowlist.includes(origin)) {
+        return { allowed: true, allow_origin: origin };
+    }
+    if (host) {
+        try {
+            const parsed = new URL(origin);
+            if (parsed.host === host) {
+                return { allowed: true, allow_origin: origin };
+            }
+        } catch {
+            return { allowed: false, allow_origin: '' };
+        }
+    }
+    return { allowed: false, allow_origin: '' };
+};
+
+export class C_Sliding_Window_Limiter {
+    constructor(max_requests = RATE_LIMIT_MAX_REQUESTS, window_ms = RATE_LIMIT_WINDOW_MS) {
+        this.max_requests = max_requests;
+        this.window_ms = window_ms;
+        this.buckets = new Map();
+    }
+
+    F_Check(client_ip, now = Date.now()) {
+        const key = client_ip || 'local';
+        const cutoff = now - this.window_ms;
+        const timestamps = (this.buckets.get(key) || []).filter((ts) => ts > cutoff);
+        if (timestamps.length >= this.max_requests) {
+            const retry_after_sec = Math.max(1, Math.ceil((timestamps[0] + this.window_ms - now) / 1000));
+            this.buckets.set(key, timestamps);
+            return { allowed: false, remaining: 0, retry_after_sec };
+        }
+        timestamps.push(now);
+        this.buckets.set(key, timestamps);
+        return { allowed: true, remaining: this.max_requests - timestamps.length, retry_after_sec: 0 };
+    }
+
+    F_Reset() {
+        this.buckets.clear();
+    }
+}
+
+const Default_Rate_Limiter = new C_Sliding_Window_Limiter();
+
+export const F_Reset_Rate_Limiter = () => Default_Rate_Limiter.F_Reset();
+
+const F_Get_Client_Ip = (request) => {
+    const vercel_fwd = request.headers?.['x-vercel-forwarded-for'];
+    if (typeof vercel_fwd === 'string' && vercel_fwd.trim()) {
+        return vercel_fwd.split(',')[0].trim();
+    }
+    const real_ip = request.headers?.['x-real-ip'];
+    if (typeof real_ip === 'string' && real_ip.trim()) {
+        return real_ip.trim();
+    }
+    return request.socket?.remoteAddress || 'local';
+};
+
 const F_Send_Json = (response, status, body) => {
     response.statusCode = status;
     response.setHeader('content-type', 'application/json; charset=utf-8');
     response.setHeader('cache-control', 'no-store');
+    response.setHeader('x-content-type-options', 'nosniff');
     response.end(JSON.stringify(body));
 };
 
@@ -142,9 +224,11 @@ const F_Move_Inline_Images_To_Blob = async (candidates) => {
 const F_Get_Video_Media = async (uri_value, api_key) => {
     const uri = F_Get_Validated_Video_Uri(uri_value);
     if (!uri) return { status: 400, body: { error: 'Invalid video resource.' } };
-    uri.searchParams.set('key', api_key);
 
-    const provider_response = await fetch(uri, { method: 'GET' });
+    const provider_response = await fetch(uri, {
+        method: 'GET',
+        headers: { 'x-goog-api-key': api_key },
+    });
     if (!provider_response.ok || !provider_response.body) {
         return { status: 502, body: { error: 'Video download failed.' } };
     }
@@ -188,10 +272,31 @@ const F_Get_Query_Value = (request, name) => {
 };
 
 export default async function handler(request, response) {
+    const origin = request.headers?.origin || '';
+    const host = request.headers?.['x-forwarded-host'] || request.headers?.host || '';
+    const cors = F_Resolve_Cors_Origin(origin, host, process.env.ALLOWED_ORIGINS || '');
+    if (cors.allow_origin) {
+        response.setHeader('access-control-allow-origin', cors.allow_origin);
+        response.setHeader('access-control-allow-methods', 'GET, POST, OPTIONS');
+        response.setHeader('access-control-allow-headers', 'Content-Type');
+        response.setHeader('vary', 'Origin');
+    }
+    if (!cors.allowed) {
+        F_Send_Json(response, 403, { error: 'Origin is not permitted.' });
+        return;
+    }
+
     if (request.method === 'OPTIONS') {
         response.setHeader('allow', 'GET, POST, OPTIONS');
         response.statusCode = 204;
         response.end();
+        return;
+    }
+
+    const rate_state = Default_Rate_Limiter.F_Check(F_Get_Client_Ip(request));
+    if (!rate_state.allowed) {
+        response.setHeader('retry-after', String(rate_state.retry_after_sec));
+        F_Send_Json(response, 429, { error: 'Too many requests. Please wait a moment and try again.' });
         return;
     }
 
@@ -268,10 +373,13 @@ export default async function handler(request, response) {
                 return;
             }
             const provider_response = await fetch(
-                `https://generativelanguage.googleapis.com/v1beta/models/imagen-4.0-fast-generate-001:predict?key=${encodeURIComponent(api_key)}`,
+                'https://generativelanguage.googleapis.com/v1beta/models/imagen-4.0-fast-generate-001:predict',
                 {
                     method: 'POST',
-                    headers: { 'content-type': 'application/json' },
+                    headers: {
+                        'content-type': 'application/json',
+                        'x-goog-api-key': api_key,
+                    },
                     body: JSON.stringify({
                         instances: [{ prompt: payload.prompt }],
                         parameters: { sampleCount: 1, aspectRatio: '3:4', personGeneration: 'allow_adult' },
@@ -338,7 +446,7 @@ export default async function handler(request, response) {
 
         F_Send_Json(response, 400, { error: 'Unsupported Gemini operation.' });
     } catch (error) {
-        const message = error?.message || '';
+        const message = F_Sanitize_For_Logs(error?.message || '');
         if (/blob|storage|oidc|store/i.test(message)) {
             F_Send_Json(response, 503, { error: 'Private media storage is not connected to this deployment.' });
             return;

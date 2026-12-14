@@ -26,14 +26,23 @@ test('browser source has no Gemini SDK, key reference, or provider URL', async (
     assert.match(source, /\/api\/gemini/);
 });
 
-test('server proxy owns provider credentials and all production operations', async () => {
-    const proxy = await readFile(path.join(root, 'netlify', 'functions', 'gemini.js'), 'utf8');
+test('server proxy owns provider credentials, header auth, and all production operations', async () => {
+    const proxy = await readFile(path.join(root, 'api', 'gemini.js'), 'utf8');
     assert.match(proxy, /process\.env\.GEMINI_API_KEY/);
     assert.doesNotMatch(proxy, /VITE_GEMINI_API_KEY/);
+    assert.match(proxy, /x-goog-api-key/);
+    assert.doesNotMatch(proxy, /\?key=\$\{/);
     for (const operation of ['generateContent', 'generateImagen', 'videoStart', 'videoPoll']) {
         assert.ok(proxy.includes(operation), `missing proxy operation ${operation}`);
     }
-    assert.match(proxy, /path:\s*'\/api\/gemini'/);
+});
+
+test('vercel.json enforces security headers and excludes /api/ from SPA catch-all', async () => {
+    const vercel_cfg = await readFile(path.join(root, 'vercel.json'), 'utf8');
+    assert.match(vercel_cfg, /X-Frame-Options/);
+    assert.match(vercel_cfg, /X-Content-Type-Options/);
+    assert.match(vercel_cfg, /Strict-Transport-Security/);
+    assert.match(vercel_cfg, /\(\?!api\/\)/);
 });
 
 test('environment template uses a server-only Gemini key name', async () => {

@@ -15,6 +15,7 @@
     "typecheck": "tsc --noEmit -p tsconfig.client.json && tsc --noEmit -p tsconfig.server.json",
     "build": "npm run build:client",
     "check": "npm run typecheck && npm run build:client",
+    "test": "node --test tests/api/*.test.js tests/security_boundary.test.js",
     "test:api": "node --test tests/api/*.test.js"
   },
   "keywords": [],
@@ -53,6 +54,8 @@
   "overrides": {
     "@vercel/blob": {
       "@vercel/oidc": "4.0.8"
-    }
+    },
+    "cross-spawn": "^7.1.1",
+    "ws": "^8.23.1"
   }
 }
